@@ -1,30 +1,31 @@
 """
-Бот «Сегодня» — планер дня, заметки и напоминания.
-Python + aiogram 3. Данные в PostgreSQL (neon.tech). Многопользовательский.
-У каждого пользователя свой планер и свой часовой пояс.
+Бот «Сегодня» + Mini App API.
+Python + aiogram 3 + aiohttp. Данные в PostgreSQL (neon.tech).
+Бот шлёт напоминания, а красивое окно (Mini App) читает/пишет те же задачи
+через защищённый API. Проверка пользователя — по подписи Telegram initData.
 """
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import os
 from datetime import datetime, timedelta
+from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo, available_timezones
 
 import asyncpg
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import CommandStart
 from aiogram.types import (
     Message,
-    CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    ReplyKeyboardMarkup,
-    KeyboardButton,
+    WebAppInfo,
 )
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiohttp import web
 
@@ -34,30 +35,18 @@ logging.basicConfig(level=logging.INFO)
 TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 DEFAULT_TZ = os.getenv("TZ", "Europe/Madrid")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "")  # адрес окна на Netlify
 
 if not TOKEN:
-    raise SystemExit("Не задан BOT_TOKEN. Добавь переменную окружения BOT_TOKEN.")
+    raise SystemExit("Не задан BOT_TOKEN.")
 if not DATABASE_URL:
-    raise SystemExit("Не задан DATABASE_URL. Добавь строку подключения к базе neon.tech.")
+    raise SystemExit("Не задан DATABASE_URL.")
 
 bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher(storage=MemoryStorage())
 pool: asyncpg.Pool | None = None
 
-POPULAR_TZ = [
-    ("🇪🇸 Мадрид", "Europe/Madrid"),
-    ("🇷🇺 Москва", "Europe/Moscow"),
-    ("🇺🇦 Киев", "Europe/Kyiv"),
-    ("🇰🇿 Алматы", "Asia/Almaty"),
-    ("🇬🇧 Лондон", "Europe/London"),
-    ("🇩🇪 Берлин", "Europe/Berlin"),
-    ("🇹🇷 Стамбул", "Europe/Istanbul"),
-    ("🇦🇪 Дубай", "Asia/Dubai"),
-    ("🇺🇸 Нью-Йорк", "America/New_York"),
-    ("🇹🇭 Бангкок", "Asia/Bangkok"),
-]
-
-# ---- база данных ----
+# ---- база ----
 async def init_db():
     async with pool.acquire() as conn:
         await conn.execute("""CREATE TABLE IF NOT EXISTS users(
@@ -90,144 +79,104 @@ async def get_user_tz(user_id) -> ZoneInfo:
     except Exception:
         return ZoneInfo(DEFAULT_TZ)
 
-async def ensure_user(user_id):
+async def ensure_user(user_id, tz=None):
     async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO users(user_id, tz) VALUES($1,$2) ON CONFLICT (user_id) DO NOTHING",
-            user_id, DEFAULT_TZ,
-        )
-
-# ---- состояния ----
-class AddTask(StatesGroup):
-    text = State()
-    time = State()
-
-class AddNote(StatesGroup):
-    text = State()
-
-# ---- клавиатуры ----
-def main_kb():
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="➕ Задача"), KeyboardButton(text="📝 Заметка")],
-            [KeyboardButton(text="✓ Мой день"), KeyboardButton(text="🕓 Таймлайн")],
-            [KeyboardButton(text="💭 Заметки"), KeyboardButton(text="🌍 Часовой пояс")],
-        ],
-        resize_keyboard=True,
-    )
-
-def skip_time_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Без времени", callback_data="notime")]
-    ])
-
-def tz_kb():
-    rows = []
-    for i in range(0, len(POPULAR_TZ), 2):
-        chunk = POPULAR_TZ[i:i+2]
-        rows.append([InlineKeyboardButton(text=name, callback_data=f"tz:{val}") for name, val in chunk])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+        if tz:
+            await conn.execute(
+                "INSERT INTO users(user_id, tz) VALUES($1,$2) "
+                "ON CONFLICT (user_id) DO UPDATE SET tz=$2", user_id, tz)
+        else:
+            await conn.execute(
+                "INSERT INTO users(user_id, tz) VALUES($1,$2) "
+                "ON CONFLICT (user_id) DO NOTHING", user_id, DEFAULT_TZ)
 
 # ---- /start ----
 @dp.message(CommandStart())
 async def start(m: Message):
     await ensure_user(m.from_user.id)
+    kb = None
+    if WEBAPP_URL:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🌞 Открыть планер", web_app=WebAppInfo(url=WEBAPP_URL))
+        ]])
     await m.answer(
         "Привет! Я <b>Сегодня</b> — твой планер дня 🌞\n\n"
-        "• <b>➕ Задача</b> — добавить дело, можно со временем\n"
-        "• <b>📝 Заметка</b> — записать мысль\n"
-        "• <b>✓ Мой день</b> — список задач\n"
-        "• <b>🕓 Таймлайн</b> — задачи по времени\n"
-        "• <b>💭 Заметки</b> — все записи\n"
-        "• <b>🌍 Часовой пояс</b> — настрой свой, чтобы напоминания приходили вовремя\n\n"
-        "Если у задачи есть время — я <b>пришлю напоминание</b> 🔔\n\n"
-        "Совет: сразу загляни в «🌍 Часовой пояс» и выбери свой город.",
-        reply_markup=main_kb(),
+        "Нажми кнопку ниже, чтобы открыть красивый планер. "
+        "Добавляй задачи со временем — и я пришлю напоминание 🔔",
+        reply_markup=kb,
     )
 
-# ---- часовой пояс ----
-@dp.message(F.text == "🌍 Часовой пояс")
-async def tz_menu(m: Message):
-    await ensure_user(m.from_user.id)
-    tz = await get_user_tz(m.from_user.id)
-    now = datetime.now(tz).strftime("%H:%M")
-    await m.answer(
-        f"Твой текущий пояс: <b>{tz.key}</b> (сейчас {now})\n\n"
-        "Выбери город из списка — или напиши свой пояс "
-        "в формате <code>Europe/Moscow</code>:",
-        reply_markup=tz_kb(),
-    )
+# ---- проверка подписи Telegram initData ----
+def check_init_data(init_data: str) -> dict | None:
+    """Проверяет подпись данных от Telegram WebApp. Возвращает данные пользователя или None."""
+    try:
+        parsed = dict(parse_qsl(init_data, strict_parsing=True))
+        recv_hash = parsed.pop("hash", None)
+        if not recv_hash:
+            return None
+        data_check = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+        secret = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
+        calc_hash = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc_hash, recv_hash):
+            return None
+        user = json.loads(parsed.get("user", "{}"))
+        return user if user.get("id") else None
+    except Exception as e:
+        logging.warning(f"initData check failed: {e}")
+        return None
 
-@dp.callback_query(F.data.startswith("tz:"))
-async def tz_set(cb: CallbackQuery):
-    tzname = cb.data.split(":", 1)[1]
+async def auth(request) -> int | None:
+    """Достаёт и проверяет пользователя из заголовка запроса."""
+    init_data = request.headers.get("X-Init-Data", "")
+    user = check_init_data(init_data)
+    if not user:
+        return None
+    return int(user["id"])
+
+# ---- CORS ----
+def cors(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Init-Data"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return resp
+
+async def options_handler(request):
+    return cors(web.Response())
+
+# ---- API: получить все данные ----
+async def api_state(request):
+    uid = await auth(request)
+    if not uid:
+        return cors(web.json_response({"error": "auth"}, status=401))
+    await ensure_user(uid)
+    tz = await get_user_tz(uid)
     async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO users(user_id, tz) VALUES($1,$2) "
-            "ON CONFLICT (user_id) DO UPDATE SET tz=$2",
-            cb.from_user.id, tzname,
-        )
-    now = datetime.now(ZoneInfo(tzname)).strftime("%H:%M")
-    await cb.message.edit_text(f"✅ Пояс установлен: <b>{tzname}</b>\nСейчас у тебя {now} 🕓")
-    await cb.answer("Готово")
+        tasks = await conn.fetch(
+            "SELECT id,text,time,done FROM tasks WHERE user_id=$1 "
+            "ORDER BY done, COALESCE(time,'99:99'), id", uid)
+        notes = await conn.fetch(
+            "SELECT id,text,created FROM notes WHERE user_id=$1 ORDER BY id DESC", uid)
+    return cors(web.json_response({
+        "tz": tz.key,
+        "tasks": [dict(t) for t in tasks],
+        "notes": [{"id": n["id"], "text": n["text"],
+                   "created": n["created"].astimezone(tz).strftime("%d.%m %H:%M")}
+                  for n in notes],
+    }))
 
-@dp.message(F.text.regexp(r"^[A-Za-z]+/[A-Za-z_]+$"))
-async def tz_manual(m: Message, state: FSMContext):
-    if await state.get_state() is not None:
-        return
-    tzname = m.text.strip()
-    if tzname not in available_timezones():
-        await m.answer("Не знаю такой пояс 🤔 Попробуй формат <code>Europe/Moscow</code> или выбери из списка.")
-        return
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO users(user_id, tz) VALUES($1,$2) "
-            "ON CONFLICT (user_id) DO UPDATE SET tz=$2",
-            m.from_user.id, tzname,
-        )
-    now = datetime.now(ZoneInfo(tzname)).strftime("%H:%M")
-    await m.answer(f"✅ Пояс установлен: <b>{tzname}</b>\nСейчас у тебя {now} 🕓")
-
-# ---- задачи ----
-@dp.message(F.text == "➕ Задача")
-async def task_start(m: Message, state: FSMContext):
-    await ensure_user(m.from_user.id)
-    await state.set_state(AddTask.text)
-    await m.answer("Что нужно сделать? Напиши текст задачи 👇")
-
-@dp.message(AddTask.text)
-async def task_got_text(m: Message, state: FSMContext):
-    await state.update_data(text=m.text.strip())
-    await state.set_state(AddTask.time)
-    await m.answer(
-        "Во сколько напомнить? Напиши время в формате <b>ЧЧ:ММ</b> (например 14:30).\n"
-        "Или нажми «Без времени».",
-        reply_markup=skip_time_kb(),
-    )
-
-@dp.callback_query(F.data == "notime", AddTask.time)
-async def task_notime(cb: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    await save_task(cb.from_user.id, data["text"], None)
-    await state.clear()
-    await cb.message.edit_text(f"✅ Добавил: <b>{esc(data['text'])}</b>")
-    await cb.answer("Готово")
-
-@dp.message(AddTask.time)
-async def task_got_time(m: Message, state: FSMContext):
-    t = parse_time(m.text.strip())
-    if not t:
-        await m.answer("Не понял время. Напиши в формате <b>ЧЧ:ММ</b>, например 09:15 🙏")
-        return
-    data = await state.get_data()
-    await save_task(m.from_user.id, data["text"], t)
-    await state.clear()
-    await m.answer(f"✅ Добавил: <b>{esc(data['text'])}</b> на <b>{t}</b>\nНапомню в это время 🔔")
-
-async def save_task(user_id, text, time_str):
+# ---- API: добавить задачу ----
+async def api_add_task(request):
+    uid = await auth(request)
+    if not uid:
+        return cors(web.json_response({"error": "auth"}, status=401))
+    body = await request.json()
+    text = (body.get("text") or "").strip()
+    time_str = parse_time(body.get("time") or "")
+    if not text:
+        return cors(web.json_response({"error": "empty"}, status=400))
     remind_at = None
     if time_str:
-        tz = await get_user_tz(user_id)
+        tz = await get_user_tz(uid)
         now = datetime.now(tz)
         hh, mm = map(int, time_str.split(":"))
         dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
@@ -235,131 +184,75 @@ async def save_task(user_id, text, time_str):
             dt += timedelta(days=1)
         remind_at = dt
     async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO tasks(user_id,text,time,remind_at) VALUES($1,$2,$3,$4)",
-            user_id, text, time_str, remind_at,
-        )
+        row = await conn.fetchrow(
+            "INSERT INTO tasks(user_id,text,time,remind_at) VALUES($1,$2,$3,$4) "
+            "RETURNING id,text,time,done", uid, text, time_str, remind_at)
+    return cors(web.json_response(dict(row)))
 
-# ---- заметки ----
-@dp.message(F.text == "📝 Заметка")
-async def note_start(m: Message, state: FSMContext):
-    await ensure_user(m.from_user.id)
-    await state.set_state(AddNote.text)
-    await m.answer("Запиши мысль, идею — что угодно 💭")
-
-@dp.message(AddNote.text)
-async def note_got(m: Message, state: FSMContext):
+# ---- API: переключить/удалить задачу ----
+async def api_toggle_task(request):
+    uid = await auth(request)
+    if not uid:
+        return cors(web.json_response({"error": "auth"}, status=401))
+    body = await request.json()
+    tid = int(body.get("id", 0))
     async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO notes(user_id,text) VALUES($1,$2)",
-            m.from_user.id, m.text.strip(),
-        )
-    await state.clear()
-    await m.answer("📌 Заметка сохранена!")
-
-# ---- мой день ----
-@dp.message(F.text == "✓ Мой день")
-async def my_day(m: Message):
-    rows = await get_tasks(m.from_user.id)
-    if not rows:
-        await m.answer("На сегодня задач нет 🌱\nДобавь первую через «➕ Задача».")
-        return
-    done = sum(1 for r in rows if r["done"])
-    total = len(rows)
-    bar = progress_bar(done, total)
-    for r in rows:
-        await send_task_card(m.chat.id, r)
-    await m.answer(f"<b>Мой день</b>  ({done}/{total})\n{bar}", reply_markup=main_kb())
-
-async def send_task_card(chat_id, r):
-    mark = "✅" if r["done"] else "⬜️"
-    time_part = f" · 🕓 {r['time']}" if r["time"] else ""
-    text = f"{mark} <b>{esc(r['text'])}</b>{time_part}"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="Готово ✅" if not r["done"] else "Вернуть ↩️",
-            callback_data=f"toggle:{r['id']}"),
-        InlineKeyboardButton(text="🗑", callback_data=f"del:{r['id']}"),
-    ]])
-    await bot.send_message(chat_id, text, reply_markup=kb)
-
-# ---- таймлайн ----
-@dp.message(F.text == "🕓 Таймлайн")
-async def timeline(m: Message):
-    rows = [r for r in await get_tasks(m.from_user.id) if r["time"]]
-    rows.sort(key=lambda r: r["time"])
-    if not rows:
-        await m.answer("Нет задач со временем 🕓\nДобавь задачу и укажи время — она появится в таймлайне.")
-        return
-    lines = ["<b>🕓 Таймлайн дня</b>\n"]
-    for i, r in enumerate(rows):
-        dot = "🟢" if r["done"] else "🟡"
-        lines.append(f"<b>{r['time']}</b>  {dot}  {esc(r['text'])}")
-        if i < len(rows) - 1:
-            lines.append("        ┃")
-    await m.answer("\n".join(lines))
-
-# ---- список заметок ----
-@dp.message(F.text == "💭 Заметки")
-async def list_notes(m: Message):
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT * FROM notes WHERE user_id=$1 ORDER BY id DESC", m.from_user.id
-        )
-    if not rows:
-        await m.answer("Заметок пока нет 💭\nДобавь через «📝 Заметка».")
-        return
-    tz = await get_user_tz(m.from_user.id)
-    await m.answer("<b>💭 Твои заметки</b>")
-    for r in rows:
-        when = r["created"].astimezone(tz).strftime("%d.%m %H:%M")
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"delnote:{r['id']}")
-        ]])
-        await bot.send_message(m.chat.id, f"📌 {esc(r['text'])}\n<i>{when}</i>", reply_markup=kb)
-
-# ---- колбэки ----
-@dp.callback_query(F.data.startswith("toggle:"))
-async def cb_toggle(cb: CallbackQuery):
-    tid = int(cb.data.split(":")[1])
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 AND user_id=$2", tid, cb.from_user.id)
+        row = await conn.fetchrow("SELECT done FROM tasks WHERE id=$1 AND user_id=$2", tid, uid)
         if not row:
-            await cb.answer("Не найдено"); return
+            return cors(web.json_response({"error": "notfound"}, status=404))
         new = 0 if row["done"] else 1
         await conn.execute("UPDATE tasks SET done=$1 WHERE id=$2", new, tid)
-        row = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1", tid)
-    mark = "✅" if row["done"] else "⬜️"
-    time_part = f" · 🕓 {row['time']}" if row["time"] else ""
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="Готово ✅" if not row["done"] else "Вернуть ↩️", callback_data=f"toggle:{tid}"),
-        InlineKeyboardButton(text="🗑", callback_data=f"del:{tid}"),
-    ]])
-    await cb.message.edit_text(f"{mark} <b>{esc(row['text'])}</b>{time_part}", reply_markup=kb)
-    await cb.answer("🎉 Молодец!" if row["done"] else "Вернул в работу")
+    return cors(web.json_response({"id": tid, "done": new}))
 
-@dp.callback_query(F.data.startswith("del:"))
-async def cb_del(cb: CallbackQuery):
-    tid = int(cb.data.split(":")[1])
+async def api_del_task(request):
+    uid = await auth(request)
+    if not uid:
+        return cors(web.json_response({"error": "auth"}, status=401))
+    body = await request.json()
+    tid = int(body.get("id", 0))
     async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM tasks WHERE id=$1 AND user_id=$2", tid, cb.from_user.id)
-    await cb.message.edit_text("🗑 Удалено")
-    await cb.answer()
+        await conn.execute("DELETE FROM tasks WHERE id=$1 AND user_id=$2", tid, uid)
+    return cors(web.json_response({"ok": True}))
 
-@dp.callback_query(F.data.startswith("delnote:"))
-async def cb_delnote(cb: CallbackQuery):
-    nid = int(cb.data.split(":")[1])
+# ---- API: заметки ----
+async def api_add_note(request):
+    uid = await auth(request)
+    if not uid:
+        return cors(web.json_response({"error": "auth"}, status=401))
+    body = await request.json()
+    text = (body.get("text") or "").strip()
+    if not text:
+        return cors(web.json_response({"error": "empty"}, status=400))
+    tz = await get_user_tz(uid)
     async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM notes WHERE id=$1 AND user_id=$2", nid, cb.from_user.id)
-    await cb.message.edit_text("🗑 Заметка удалена")
-    await cb.answer()
+        row = await conn.fetchrow(
+            "INSERT INTO notes(user_id,text) VALUES($1,$2) RETURNING id,text,created",
+            uid, text)
+    return cors(web.json_response({
+        "id": row["id"], "text": row["text"],
+        "created": row["created"].astimezone(tz).strftime("%d.%m %H:%M")}))
 
-# ---- /clear ----
-@dp.message(Command("clear"))
-async def clear_done(m: Message):
+async def api_del_note(request):
+    uid = await auth(request)
+    if not uid:
+        return cors(web.json_response({"error": "auth"}, status=401))
+    body = await request.json()
+    nid = int(body.get("id", 0))
     async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM tasks WHERE user_id=$1 AND done=1", m.from_user.id)
-    await m.answer("🧹 Выполненные задачи убраны.")
+        await conn.execute("DELETE FROM notes WHERE id=$1 AND user_id=$2", nid, uid)
+    return cors(web.json_response({"ok": True}))
+
+# ---- API: часовой пояс ----
+async def api_set_tz(request):
+    uid = await auth(request)
+    if not uid:
+        return cors(web.json_response({"error": "auth"}, status=401))
+    body = await request.json()
+    tzname = body.get("tz", "")
+    if tzname not in available_timezones():
+        return cors(web.json_response({"error": "badtz"}, status=400))
+    await ensure_user(uid, tz=tzname)
+    return cors(web.json_response({"tz": tzname}))
 
 # ---- напоминания ----
 async def reminder_loop():
@@ -368,32 +261,24 @@ async def reminder_loop():
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
                     "SELECT * FROM tasks WHERE remind_at IS NOT NULL "
-                    "AND reminded=0 AND done=0 AND remind_at <= now()"
-                )
+                    "AND reminded=0 AND done=0 AND remind_at <= now()")
                 for r in rows:
                     try:
                         await bot.send_message(
                             r["user_id"],
-                            f"🔔 <b>Напоминание</b>\n\n«{esc(r['text'])}»\nВремя: {r['time']}",
-                        )
+                            f"🔔 <b>Напоминание</b>\n\n«{esc(r['text'])}»\nВремя: {r['time']}")
                     except Exception as e:
-                        logging.warning(f"send reminder failed: {e}")
+                        logging.warning(f"reminder failed: {e}")
                     await conn.execute("UPDATE tasks SET reminded=1 WHERE id=$1", r["id"])
         except Exception as e:
             logging.error(f"reminder loop error: {e}")
         await asyncio.sleep(30)
 
 # ---- утилиты ----
-async def get_tasks(user_id):
-    async with pool.acquire() as conn:
-        return await conn.fetch(
-            "SELECT * FROM tasks WHERE user_id=$1 "
-            "ORDER BY done, COALESCE(time,'99:99'), id",
-            user_id,
-        )
-
 def parse_time(s):
-    s = s.replace(".", ":").replace(" ", "")
+    s = (s or "").replace(".", ":").replace(" ", "")
+    if not s:
+        return None
     if ":" not in s and len(s) in (3, 4) and s.isdigit():
         s = s[:-2] + ":" + s[-2:]
     try:
@@ -405,22 +290,24 @@ def parse_time(s):
         pass
     return None
 
-def progress_bar(done, total, width=10):
-    if total == 0:
-        return "▱" * width
-    filled = round(done / total * width)
-    return "▰" * filled + "▱" * (width - filled)
-
 def esc(s):
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-# ---- keep-alive ----
+# ---- веб-сервер ----
 async def health(request):
     return web.Response(text="Бот «Сегодня» работает 🌞")
 
 async def start_web():
     app = web.Application()
     app.router.add_get("/", health)
+    app.router.add_post("/api/state", api_state)
+    app.router.add_post("/api/task/add", api_add_task)
+    app.router.add_post("/api/task/toggle", api_toggle_task)
+    app.router.add_post("/api/task/del", api_del_task)
+    app.router.add_post("/api/note/add", api_add_note)
+    app.router.add_post("/api/note/del", api_del_note)
+    app.router.add_post("/api/tz", api_set_tz)
+    app.router.add_route("OPTIONS", "/api/{tail:.*}", options_handler)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", "10000"))
